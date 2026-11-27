@@ -149,7 +149,7 @@ function Dashboard({ profile, email, zone, people, refresh }: { profile: Profile
     <main className="screen">
       {tab === 'Главная' && <><Brand/><Schedule day={day} setDay={chooseDay} zone={zone} people={people} editor={false} home/>
         <div className="row"><button onClick={() => setTab('Наряды')}>Календарь нарядов</button><button onClick={() => setTab('Новости')}>Лента новостей</button></div></>}
-      {tab === 'Наряды' && <Schedule day={day} setDay={chooseDay} zone={zone} people={people} editor={profile.role === 'editor'} audit={profile.role !== 'member'}/>}
+      {tab === 'Наряды' && <Schedule day={day} setDay={chooseDay} zone={zone} people={people} editor={profile.role === 'admin' || profile.role === 'editor'} audit={profile.role !== 'member'}/>}
       {tab === 'Новости' && <NewsFeed zone={zone}/>}
       {tab === 'Настройки' && <>
         <h1>Настройки</h1><div className="panel stack">

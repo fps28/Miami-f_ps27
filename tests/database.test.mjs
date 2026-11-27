@@ -95,6 +95,50 @@ test('Database permissions, cycles, day boundaries, replacement, transition and 
     await db.exec('reset role');
     await a.rejects(db.query('insert into shifts(cycle_id,person_id,starts,ends) select cycle_id,person_id,starts,ends from shifts where not cancelled limit 1'), /exclusion constraint/);
   });
+  await t.test('upgrade preserves data and grants schedule RPCs to the active admin only', async () => {
+    await login(admin);
+    await a.rejects(plan(), /Недостаточно прав/);
+    await db.exec('reset role');
+    const snapshot = async () => (await db.query(`
+      select (select jsonb_agg(to_jsonb(p) order by id) from profiles p) profiles,
+             (select jsonb_agg(to_jsonb(s) order by id) from shifts s) shifts,
+             (select jsonb_agg(to_jsonb(a) order by id) from audit a) audit
+    `)).rows;
+    const beforeMigration = await snapshot();
+    await db.exec(await readFile('supabase/migrations/202611270002_admin_editor_permissions.sql', 'utf8'));
+    a.deepEqual(await snapshot(), beforeMigration);
+    await login(admin);
+    a.equal((await db.query('select my_role() as role')).rows[0].role, 'admin');
+    await a.rejects(db.query("update shifts set cancelled=true"), /permission denied/);
+    await a.rejects(db.query("select require_role(array['editor'])"), /permission denied/);
+    const params = [null,7,[],'extend',false,null,null];
+    const preview = await plan(params);
+    a.equal(preview.rows.length, 42);
+    await plan([...params.slice(0,5),preview.revision,randomUUID()]);
+    const shift = (await db.query('select * from shifts where not cancelled order by starts desc limit 1')).rows[0];
+    const replacement = ids.find(id => id !== shift.person_id);
+    const before = { starts: shift.starts, ends: shift.ends, person: shift.person_id };
+    await db.query("select change_shift($1,'replace',$2,$3)", [shift.id,replacement,before]);
+    const rep = (await db.query('select * from replacements where shift_id=$1',[shift.id])).rows[0];
+    a.equal(rep.actor,admin);
+    await db.query("select change_shift($1,'revoke',null,$2)", [shift.id,{...before,replacement:rep.id}]);
+    await db.query("select change_shift($1,'edit',$2,$3,$4,$5)", [shift.id,replacement,before,shift.starts,shift.ends]);
+    const entries = (await db.query('select distinct kind from audit where actor=$1 order by kind',[admin])).rows;
+    a.deepEqual(entries.map(x => x.kind), ['edit','publish','replace','revoke']);
+    await login(editor);
+    a.equal((await plan(params)).rows.length,42);
+    await a.rejects(db.query("select admin('person', $1)", [{ name: 'Denied' }]), /Недостаточно прав/);
+    await login(member);
+    await a.rejects(plan(params), /Недостаточно прав/);
+    await a.rejects(db.query("select change_shift($1,'revoke',null,$2)", [shift.id,before]), /Недостаточно прав/);
+    a.equal((await db.query('select * from audit')).rows.length, 0);
+    await db.exec('reset role');
+    await db.query('update profiles set active=false where id=$1',[admin]);
+    await login(admin);
+    await a.rejects(plan(params), /Недостаточно прав/);
+    await db.exec('reset role');
+    await db.query('update profiles set active=true where id=$1',[admin]);
+  });
   await t.test('administrator transfers edit rights; agents are scheduled once per 24 hours', async () => {
     await login(admin);
     await db.query("select admin('editor', jsonb_build_object('id',$1::uuid))",[member]);

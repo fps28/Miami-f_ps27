@@ -29,6 +29,7 @@ test('Android viewport, navigation, participant controls, and offline shell', as
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize().width);
   await page.getByRole('button',{name:'Наряды',exact:true}).click();
   await expect(page.getByText('Новый цикл или продление')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Изменить наряд' })).toHaveCount(0);
   await page.getByRole('button',{name:'Новости',exact:true}).click();
   await expect(page.getByText('Свежих материалов пока нет.')).toBeVisible();
   await page.getByRole('button',{name:'Настройки',exact:true}).click();
@@ -44,6 +45,22 @@ test('Android viewport, navigation, participant controls, and offline shell', as
   await expect(page.getByRole('status')).toContainText('Нет соединения');
   await expect(page.getByText(/Длинное-Кодовое-Имя/)).toHaveCount(0);
 });
+
+for (const role of ['admin', 'editor']) {
+  test(`${role} can open schedule controls with role-specific settings`, async ({ page }) => {
+    await page.route('https://fixture.supabase.co/rest/v1/profiles?*', route => {
+      const profile = { id: uid, display_name: 'Проверка', role, active: true };
+      return route.fulfill({ json: new URL(route.request().url()).searchParams.has('id') ? profile : [profile] });
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Наряды', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Изменить наряд' })).toBeVisible();
+    await page.getByRole('button', { name: 'Новый цикл или продление' }).click();
+    await expect(page.getByRole('button', { name: 'Рассчитать' })).toBeVisible();
+    await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Управление', exact: true })).toHaveCount(role === 'admin' ? 1 : 0);
+  });
+}
 
 test('database failure has a working retry button', async ({ page }) => {
   const shifts = 'https://fixture.supabase.co/rest/v1/shifts?*';

@@ -62,6 +62,46 @@ for (const role of ['admin', 'editor']) {
   });
 }
 
+test('flexible planner adds, reorders and removes rows and publishes their durations', async ({ page }) => {
+  const people = [{id:'person',name:'Альфа'}, {id:'beta',name:'Бета'}, {id:'gamma',name:'Гамма'}];
+  await page.route('https://fixture.supabase.co/rest/v1/people?*', route => route.fulfill({json:people}));
+  await page.route('https://fixture.supabase.co/rest/v1/profiles?*', route =>
+    route.fulfill({ json: { id: uid, display_name: 'Проверка', role: 'admin', active: true } }));
+  const calls = [];
+  await page.route('https://fixture.supabase.co/rest/v1/rpc/plan_flexible', route => {
+    const params = route.request().postDataJSON();
+    calls.push(params);
+    return route.fulfill({ json: {
+      cycle_minutes: 135, revision: 9, overlap: 0, cut: false, cut_end: null,
+      rows: [{ starts:'2026-11-29T19:00:00Z',ends:'2026-11-29T21:00:00Z',name:'Бета' }],
+    } });
+  });
+  await page.goto('/');
+  await page.getByRole('button',{ name:'Наряды', exact:true }).click();
+  await page.getByRole('button',{ name:'Новый цикл или продление' }).click();
+  const row = index => page.getByRole('group', { name: `Участник ${index}`, exact:true });
+  await row(1).getByLabel('Кодовое имя').selectOption('person');
+  await row(1).getByLabel('Часы').fill('0');
+  await expect(page.getByRole('button',{ name:'Рассчитать' })).toBeDisabled();
+  await row(1).getByLabel('Минуты').fill('15');
+  await page.getByRole('button',{ name:'Добавить участника' }).click();
+  await row(2).getByLabel('Кодовое имя').selectOption('beta');
+  await row(2).getByLabel('Часы').fill('2');
+  await page.getByRole('button',{ name:'Добавить участника' }).click();
+  await row(3).getByLabel('Кодовое имя').selectOption('gamma');
+  await page.getByRole('button',{ name:'Удалить участника 3' }).click();
+  await page.getByRole('button',{ name:'Поднять участника 2' }).click();
+  await expect(page.getByText('Полный цикл · 2 ч 15 мин')).toBeVisible();
+  await page.getByLabel('Начало по времени коллектива').fill('2026-11-29T22:00:00');
+  await page.getByRole('button',{ name:'Рассчитать' }).click();
+  await expect(page.getByText('Предпросмотр · 1 нарядов')).toBeVisible();
+  expect(calls[0]).toMatchObject({ p_roster:['beta','person'], p_minutes:[120,15] });
+  await page.getByRole('checkbox',{ name:'Подтверждаю публикацию этого графика' }).check();
+  await page.getByRole('button',{ name:'Опубликовать' }).click();
+  await expect.poll(() => calls.length).toBe(2);
+  expect(calls[1]).toMatchObject({ p_roster:['beta','person'], p_minutes:[120,15], p_revision:9, p_request:expect.any(String) });
+});
+
 test('database failure has a working retry button', async ({ page }) => {
   const shifts = 'https://fixture.supabase.co/rest/v1/shifts?*';
   await page.route(shifts, route =>

@@ -157,4 +157,97 @@ test('Database permissions, cycles, day boundaries, replacement, transition and 
     await db.query(article);
     await a.rejects(db.query(article), /unique constraint/);
   });
+  await t.test('flexible upgrade preserves past rows and keeps variable rotations continuous', async () => {
+    await db.exec('reset role');
+    const snapshot = async () => (await db.query(`
+      select (select jsonb_agg(to_jsonb(c)-'durations_minutes' order by id) from cycles c) cycles,
+             (select jsonb_agg(to_jsonb(s) order by id) from shifts s) shifts,
+             (select jsonb_agg(to_jsonb(r) order by id) from replacements r) replacements,
+             (select jsonb_agg(to_jsonb(a) order by id) from audit a) audit
+    `)).rows;
+    const beforeUpgrade = await snapshot();
+    await db.exec(await readFile('supabase/migrations/202611270003_flexible_roster.sql', 'utf8'));
+    a.deepEqual(await snapshot(),beforeUpgrade);
+    a.ok((await db.query('select durations_minutes from cycles')).rows.every(c =>
+      JSON.stringify(c.durations_minutes) === '[240,240,240,240]'));
+    const available = [...ids];
+    for (const name of ['F','G']) {
+      available.push((await db.query('insert into people(name) values($1) returning id',[name])).rows[0].id);
+    }
+    const flex = async args => (await db.query('select plan_flexible($1,$2,$3,$4,$5,$6,$7,$8) as result',args)).rows[0].result;
+    const nowEnd = async () => (await db.query('select ends from cycles where superseded_at is null order by starts desc limit 1')).rows[0].ends;
+    const assertTimeline = (rows,start,end) => {
+      a.equal(Date.parse(rows[0].starts),Date.parse(start));
+      a.equal(Date.parse(rows.at(-1).ends),Date.parse(end));
+      rows.forEach((row,i) => {
+        a.ok(Date.parse(row.ends)>Date.parse(row.starts));
+        if (i > 0) a.equal(Date.parse(row.starts),Date.parse(rows[i-1].ends));
+      });
+    };
+    const legacyExtend = [null,7,[],'extend',false,null,null];
+    await login(admin);
+    const legacy = await plan(legacyExtend);
+    a.equal(legacy.cycle_minutes,960);
+    a.equal(legacy.rows.length,42);
+    await plan([...legacyExtend.slice(0,5),legacy.revision,randomUUID()]);
+    const startAt = await nowEnd();
+    const endAt = new Date(Date.parse(startAt)+7*86400000);
+    for (const count of [1,2,3,4,5,7]) {
+      const selected = available.slice(0,count);
+      const minutes = [17,61,135,200,720,89,1440].slice(0,count);
+      const result = await flex([startAt,7,selected,minutes,'new',false,null,null]);
+      a.equal(result.cycle_minutes,minutes.reduce((sum,v)=>sum+v,0));
+      assertTimeline(result.rows,startAt,endAt);
+      for (let i=0;i<count;i++) {
+        a.equal(result.rows[i].person_id,selected[i]);
+        a.equal((Date.parse(result.rows[i].ends)-Date.parse(result.rows[i].starts))/60000,minutes[i]);
+      }
+      a.equal(result.rows[count].person_id,selected[0]);
+    }
+    const invalid = [
+      [[],[]], [[ids[0],ids[0]],[15,30]], [[randomUUID()],[30]],
+      [[ids[0]],[0]], [[ids[0]],[1441]], [[ids[0]],[null]], [[ids[0],ids[1]],[25]],
+    ];
+    for (const [selected,minutes] of invalid) {
+      await a.rejects(flex([startAt,7,selected,minutes,'new',false,null,null]), /Выберите|Укажите/);
+    }
+    const long = await flex([startAt,30,[ids[0]],[15],'new',false,null,null]);
+    a.equal(long.rows.length,2880);
+    const newArgs = [startAt,7,ids.slice(0,2),[120,180],'new',false,null,null];
+    const original = await flex(newArgs);
+    await flex([...newArgs.slice(0,6),original.revision,randomUUID()]);
+    const originalEnd = await nowEnd();
+    const last = (await db.query('select * from shifts where ends=$1 and not cancelled',[originalEnd])).rows[0];
+    a.equal(last.person_id,ids[1]);
+    a.equal((Date.parse(last.ends)-Date.parse(last.starts))/60000,60);
+    await db.query("select change_shift($1,'replace',$2,$3)", [last.id,ids[4], {
+      starts:last.starts, ends:last.ends, person:last.person_id,
+    }]);
+    const extend = [null,7,[],[],'extend',false,null,null];
+    const continuation = await flex(extend);
+    a.equal(continuation.rows[0].person_id,ids[1]);
+    a.equal((Date.parse(continuation.rows[0].ends)-Date.parse(originalEnd))/60000,120);
+    a.equal(continuation.rows[1].person_id,ids[0]);
+    assertTimeline(continuation.rows, originalEnd, new Date(Date.parse(originalEnd)+7*86400000));
+    await flex([...extend.slice(0,6),continuation.revision,randomUUID()]);
+    const acrossMidnight = original.rows.find(row => row.starts.slice(0,10)!==row.ends.slice(0,10));
+    a.ok(acrossMidnight);
+    const cutAt = new Date(Date.parse(originalEnd)+30*60000);
+    const switchArgs = [cutAt,7,ids.slice(2),[45,95,55],'new',false,null,null];
+    const change = await flex(switchArgs);
+    a.equal(change.cut,true);
+    a.ok(change.overlap>0);
+    await a.rejects(flex([...switchArgs.slice(0,6),change.revision,randomUUID()]), /Подтвердите/);
+    await flex([...switchArgs.slice(0,5),true,change.revision,randomUUID()]);
+    const rows = (await db.query('select * from shifts where not cancelled and starts >= $1 order by starts',[startAt])).rows;
+    assertTimeline(rows,startAt,new Date(cutAt.getTime()+7*86400000));
+    a.ok((await db.query('select 1 from replacements where shift_id=$1',[last.id])).rows.length);
+    await login(member);
+    a.equal((await flex(extend)).cycle_minutes,195);
+    await login(editor);
+    await a.rejects(flex(extend), /Недостаточно прав/);
+    await login('', 'anon');
+    await a.rejects(flex(extend), /permission denied/);
+  });
+
 });

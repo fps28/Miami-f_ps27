@@ -11,7 +11,7 @@ type Replacement = { id: string; substitute_id: string; revoked_at: string | nul
 type Shift = { id: string; person_id: string; starts: string; ends: string; replacements: Replacement[] };
 type Agent = { id: string; name: string; topic: string; last_success: string | null };
 type News = { id: string; url: string; source: string; title: string; summary: string; detail: string; published_at: string; discovered: boolean; limited: boolean; news_categories: { agent_id: string }[] };
-type Preview = { rows: { starts: string; ends: string; name: string }[]; revision: number; overlap: number; cut: boolean; cut_end: string | null };
+type Preview = { cycle_minutes: number; rows: { starts: string; ends: string; name: string }[]; revision: number; overlap: number; cut: boolean; cut_end: string | null };
 type Source = { kind: 'rss' | 'telegram'; url: string };
 type AgentForm = { id?: string; name: string; topic: string; instruction: string; mode: 'sources' | 'search' | 'mixed'; enabled: boolean; keywords: string[]; excluded: string[]; sources: Source[] };
 const blankAgent: AgentForm = { name: '', topic: '', instruction: '', mode: 'sources', enabled: false, keywords: [], excluded: [], sources: [] };
@@ -208,22 +208,64 @@ function Schedule({ day, setDay, zone, people, editor, home, audit }: { day: str
   </section>;
 }
 
+type CycleRow = { key: string; personId: string; hours: string; minutes: string };
+const newCycleRow = (): CycleRow => ({ key: crypto.randomUUID(), personId: '', hours: '4', minutes: '0' });
+const rowMinutes = (row: CycleRow) => Number(row.hours) * 60 + Number(row.minutes);
+const durationLabel = (minutes: number) => `${Math.floor(minutes / 60)} ч ${minutes % 60} мин`;
+const previewPage = 100;
+
 function Planner({ zone, people, done }: { zone: string; people: Person[]; done: () => void }) {
   const [mode, setMode] = useState('new');
   const [start, setStart] = useState('');
   const [days, setDays] = useState(7);
-  const [roster, setRoster] = useState(['','','','']);
+  const [roster, setRoster] = useState(() => [newCycleRow()]);
+  const [visible, setVisible] = useState(previewPage);
   const [preview, setPreview] = useState<Preview>();
   const [request, setRequest] = useState('');
   const [accept, setAccept] = useState(false);
   const action = useAction();
-  const reset = () => { setPreview(undefined); setAccept(false); };
-  const params = () => ({ p_start: mode === 'new' ? localInstant(start, zone) : null, p_days: days, p_roster: mode === 'new' ? roster : [], p_mode: mode });
+  const reset = () => { setPreview(undefined); setAccept(false); setVisible(previewPage); };
+  function updateRoster(next: CycleRow[]) {
+    setRoster(next);
+    reset();
+  }
+  function updateRow(index: number, patch: Partial<CycleRow>) {
+    updateRoster(roster.map((row, n) => n === index ? { ...row, ...patch } : row));
+  }
+  function moveRow(index: number, direction: number) {
+    const next = [...roster];
+    [next[index], next[index + direction]] = [next[index + direction], next[index]];
+    updateRoster(next);
+  }
+  const total = roster.reduce((sum, row) => sum + rowMinutes(row), 0);
+  const durationsValid = roster.every(row => {
+    const value = rowMinutes(row);
+    return Number.isInteger(value) && value >= 15 && value <= 1440;
+  });
+  const params = () => ({
+    p_start: mode === 'new' ? localInstant(start, zone) : null,
+    p_days: days,
+    p_roster: mode === 'new' ? roster.map(row => row.personId) : [],
+    p_minutes: mode === 'new' ? roster.map(rowMinutes) : [],
+    p_mode: mode,
+  });
+  async function calculate(publication?: { p_cut: boolean; p_revision: number; p_request: string }) {
+    const { p_minutes, ...legacy } = { ...params(), ...publication };
+    const response = await client().rpc('plan_flexible', { ...legacy, p_minutes });
+    if (!response.error) return response.data;
+    if (response.error.code !== 'PGRST202') throw new Error(response.error.message);
+    // Cloudflare and Supabase can be upgraded independently.
+    if (mode === 'new' && (p_minutes.length !== 4 || p_minutes.some(value => value !== 240))) {
+      throw new Error('Для гибкого цикла примените миграцию Supabase 202611270003.');
+    }
+    const result = await unwrap(client().rpc('plan', legacy));
+    return result && { ...result, cycle_minutes: 960 };
+  }
   return <form className="panel stack" onSubmit={e => {
     e.preventDefault();
     void action.run(async () => {
       reset();
-      const result = await unwrap(client().rpc('plan', params())) as Preview | null;
+      const result = await calculate() as Preview | null;
       if (!result) throw new Error('Нет результата расчёта');
       setPreview(result); setRequest(crypto.randomUUID());
     });
@@ -232,23 +274,43 @@ function Planner({ zone, people, done }: { zone: string; people: Person[]; done:
     <fieldset className="stack" disabled={action.busy}><legend>Параметры графика</legend>
     <label>Режим<select value={mode} onChange={e => { setMode(e.target.value); reset(); }}><option value="new">Новый цикл</option><option value="extend">Продление цикла</option></select></label>
     {mode === 'new' && <>
-      {roster.map((id, index) => <label key={index}>Участник {index + 1}<select required value={id} onChange={e => {
-        setRoster(r => r.map((v, n) => n === index ? e.target.value : v)); reset();
-      }}><option value="">Выберите кодовое имя</option>{people.map(p => <option key={p.id} value={p.id} disabled={id !== p.id && roster.includes(p.id)}>{p.name}</option>)}</select></label>)}
+      {people.length === 0 && <p className="muted">Сначала добавьте кодовые имена в справочник.</p>}
+      <p className="muted">От 15 минут до 24 часов на каждого.</p>
+      {roster.map((row, index) => <fieldset className="stack cycle-person" key={row.key}>
+        <legend>Участник {index + 1}</legend>
+        <label>Кодовое имя<select required value={row.personId} onChange={e => updateRow(index, { personId: e.target.value })}>
+          <option value="">Выберите кодовое имя</option>
+          {people.map(p => <option key={p.id} value={p.id} disabled={row.personId !== p.id && roster.some(other => other.personId === p.id)}>{p.name}</option>)}
+        </select></label>
+        <div className="duration-fields">
+          <label>Часы<input type="number" min="0" max="24" step="1" inputMode="numeric" value={row.hours} onChange={e => updateRow(index, { hours: e.target.value })}/></label>
+          <label>Минуты<input type="number" min="0" max="59" step="1" inputMode="numeric" value={row.minutes} onChange={e => updateRow(index, { minutes: e.target.value })}/></label>
+        </div>
+        <div className="row">
+          <button type="button" disabled={index === 0} aria-label={`Поднять участника ${index + 1}`} onClick={() => moveRow(index, -1)}>↑ Выше</button>
+          <button type="button" disabled={index === roster.length - 1} aria-label={`Опустить участника ${index + 1}`} onClick={() => moveRow(index, 1)}>↓ Ниже</button>
+          <button type="button" disabled={roster.length === 1} aria-label={`Удалить участника ${index + 1}`} onClick={() => updateRoster(roster.filter((_, n) => n !== index))}>Удалить</button>
+        </div>
+      </fieldset>)}
+      <button type="button" disabled={roster.length >= people.length} onClick={() => updateRoster([...roster, newCycleRow()])}>Добавить участника</button>
+      <p aria-live="polite">Полный цикл · {durationLabel(total)}</p>
+      {!durationsValid && <p className="error">Проверьте длительность каждого наряда.</p>}
       <label>Начало по времени коллектива<input type="datetime-local" step="1" required value={start} onChange={e => { setStart(e.target.value); reset(); }}/></label>
     </>}
     <label>Период<select value={days} onChange={e => { setDays(Number(e.target.value)); reset(); }}>{[7,14,30].map(n => <option key={n} value={n}>{n} дней</option>)}</select></label>
-    <button disabled={action.busy}>Рассчитать</button></fieldset>
+    <button disabled={action.busy || (mode === 'new' && (!durationsValid || people.length === 0))}>Рассчитать</button></fieldset>
     {action.notice}
     {preview && <>
       <h3>Предпросмотр · {preview.rows.length} нарядов</h3>
+      {mode === 'extend' && <p>Полный цикл · {durationLabel(preview.cycle_minutes)}</p>}
       {preview.overlap > 0 && <p className="error">График заменит {preview.overlap} ранее назначенных нарядов с выбранного момента. История сохранится.</p>}
       {preview.cut && <p className="error">Новый цикл начнётся посреди наряда. Подтвердите досрочное завершение или перенесите начало.</p>}
       {preview.cut_end && <button type="button" onClick={() => { setStart(localInput(preview.cut_end!, zone)); reset(); }}>Перенести на {format(preview.cut_end, zone)}</button>}
-      <ol className="preview">{preview.rows.map(row => <li key={row.starts}>{range(row.starts, row.ends, zone)} · {row.name}</li>)}</ol>
+      <ol className="preview">{preview.rows.slice(0, visible).map(row => <li key={row.starts}>{range(row.starts, row.ends, zone)} · {row.name}</li>)}</ol>
+      {visible < preview.rows.length && <button type="button" onClick={() => setVisible(n => n + previewPage)}>Показать ещё · {visible} из {preview.rows.length}</button>}
       <label className="check"><input type="checkbox" checked={accept} onChange={e => setAccept(e.target.checked)}/>{preview.cut ? 'Подтверждаю досрочное завершение и переход на новый цикл' : 'Подтверждаю публикацию этого графика'}</label>
       <button type="button" className="primary" disabled={action.busy || !accept} onClick={() => void action.run(async () => {
-        await unwrap(client().rpc('plan', { ...params(), p_cut: preview.cut, p_revision: preview.revision, p_request: request }));
+        await calculate({ p_cut: preview.cut, p_revision: preview.revision, p_request: request });
         done();
       })}>Опубликовать</button>
     </>}

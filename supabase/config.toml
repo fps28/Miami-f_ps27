@@ -1,0 +1,11 @@
+project_id = "svodka"
+
+[auth]
+enable_signup = false
+minimum_password_length = 12
+
+[functions.invite]
+verify_jwt = false
+
+[functions.news]
+verify_jwt = false

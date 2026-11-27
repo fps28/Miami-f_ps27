@@ -28,8 +28,11 @@ jobs:
       - name: Check Edge Functions
         run: |
           check_dir="$(mktemp -d)"
-          cp -R supabase/functions "$check_dir/"
+          mkdir -p "$check_dir/supabase" "$check_dir/tests"
+          cp -R supabase/functions "$check_dir/supabase/"
+          cp tests/news-edge.ts "$check_dir/tests/"
           cd "$check_dir"
           npm init -y > /dev/null
           npm install --save-exact @supabase/supabase-js@2.95.3 fast-xml-parser@5.7.0 entities@6.0.1 deno@2.9.6
-          ./node_modules/.bin/deno check --no-lock --node-modules-dir=manual functions/invite/index.ts functions/news/index.ts
+          ./node_modules/.bin/deno check --no-lock --node-modules-dir=manual supabase/functions/invite/index.ts supabase/functions/news/index.ts
+          ./node_modules/.bin/deno test --allow-env --no-lock --node-modules-dir=manual tests/news-edge.ts

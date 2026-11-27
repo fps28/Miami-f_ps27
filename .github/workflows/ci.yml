@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      VITE_SUPABASE_URL: https://fixture.supabase.co
+      VITE_SUPABASE_PUBLISHABLE_KEY: test-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:mobile
+      - name: Check Edge Functions
+        run: |
+          check_dir="$(mktemp -d)"
+          cp -R supabase/functions "$check_dir/"
+          cd "$check_dir"
+          npm init -y > /dev/null
+          npm install --save-exact @supabase/supabase-js@2.95.3 fast-xml-parser@5.7.0 entities@6.0.1 deno@2.9.6
+          ./node_modules/.bin/deno check --no-lock --node-modules-dir=manual functions/invite/index.ts functions/news/index.ts

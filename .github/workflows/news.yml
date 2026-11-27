@@ -1,0 +1,22 @@
+name: News diagnostics
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  refresh-due:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      NEWS_URL: ${{ vars.SVODKA_NEWS_URL }}
+      NEWS_SECRET: ${{ secrets.SVODKA_NEWS_CRON_SECRET }}
+    steps:
+      - name: Request scheduled refresh
+        run: |
+          if [[ -z "$NEWS_URL" || -z "$NEWS_SECRET" ]]; then
+            echo "::error::Configure SVODKA_NEWS_URL and SVODKA_NEWS_CRON_SECRET first"
+            exit 1
+          fi
+          curl --silent --show-error --fail --max-time 90 --proto '=https' \
+            --request POST --header "X-Svodka-Cron: $NEWS_SECRET" "$NEWS_URL"

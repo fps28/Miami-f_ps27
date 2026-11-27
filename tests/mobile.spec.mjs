@@ -102,6 +102,47 @@ test('flexible planner adds, reorders and removes rows and publishes their durat
   expect(calls[1]).toMatchObject({ p_roster:['beta','person'], p_minutes:[120,15], p_revision:9, p_request:expect.any(String) });
 });
 
+test('admin manually updates only the selected agent and refreshes diagnostics', async ({ page }) => {
+  await page.route('https://fixture.supabase.co/rest/v1/profiles?*', route => {
+    const profile = { id: uid, display_name: 'Проверка', role: 'admin', active: true };
+    return route.fulfill({ json: new URL(route.request().url()).searchParams.has('id') ? profile : [profile] });
+  });
+  await page.route('https://fixture.supabase.co/rest/v1/agents?*', route =>
+    route.fulfill({ json: [{id:'games', name:'Игры'}, {id:'tech', name:'Технологии'}] }));
+  let reads = 0;
+  let calls = 0;
+  await page.route('https://fixture.supabase.co/rest/v1/news_runs?*', route => {
+    reads++;
+    return route.fulfill({ json: calls ? [{id:1,started:'2026-11-27T12:00:00Z',trigger_kind:'manual',status:'success',detail:'Материалов в категории: 1.',agents:{name:'Игры'}}] : [] });
+  });
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('https://fixture.supabase.co/functions/v1/news/manual', async route => {
+    calls++;
+    expect(route.request().postDataJSON()).toEqual({agent_id:'games'});
+    expect(route.request().headers()['x-svodka-cron']).toBeUndefined();
+    if (calls === 1) {
+      await held;
+      await route.fulfill({json:{status:'success',detail:'Материалов в категории: 1.'}});
+    } else {
+      await route.fulfill({status:429,json:{error:'Повторите через 40 с.'}});
+    }
+  });
+  await page.goto('/');
+  await page.getByRole('button',{name:'Настройки',exact:true}).click();
+  const games = page.getByRole('region',{name:'Игры',exact:true});
+  await games.getByRole('button',{name:'Обновить сейчас'}).click();
+  await expect(games.getByRole('button',{name:'Обновляем…'})).toBeDisabled();
+  await expect(page.getByRole('region',{name:'Технологии'}).getByRole('button',{name:'Обновить сейчас'})).toBeEnabled();
+  release();
+  await expect(games.getByRole('status')).toContainText('Обновлено');
+  await expect.poll(() => reads).toBeGreaterThan(1);
+  await page.getByText('Диагностика обновлений').click();
+  await expect(page.getByText('Успешно · Материалов в категории: 1.')).toBeVisible();
+  await games.getByRole('button',{name:'Обновить сейчас'}).click();
+  await expect(games.getByRole('status')).toHaveText('Повторите через 40 с.');
+});
+
 test('database failure has a working retry button', async ({ page }) => {
   const shifts = 'https://fixture.supabase.co/rest/v1/shifts?*';
   await page.route(shifts, route =>

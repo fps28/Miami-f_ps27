@@ -250,4 +250,43 @@ test('Database permissions, cycles, day boundaries, replacement, transition and 
     await a.rejects(flex(extend), /permission denied/);
   });
 
+  await t.test('manual and scheduled news share a lease without changing the daily schedule', async () => {
+    await db.exec('reset role');
+    const agent = (await db.query('select id from agents limit 1')).rows[0].id;
+    const claim = async (agentId = null, actorId = null) =>
+      (await db.query('select claim_news_job($1,$2) result',[agentId,actorId])).rows[0].result;
+    const finish = async (runId, status) =>
+      (await db.query("select finish_news_job($1,$2,'fixture') result",[runId,status])).rows[0].result;
+    await db.exec(await readFile('supabase/migrations/202611270004_manual_news.sql','utf8'));
+    await login(admin);
+    await a.rejects(claim(agent,admin), /permission denied/);
+    await a.rejects(finish(0,'success'), /permission denied/);
+    await login('', 'service_role');
+    await db.query("update agents set last_attempt=now()-interval '25 hours' where id=$1",[agent]);
+    const before = (await db.query('select last_attempt from agents where id=$1',[agent])).rows[0];
+    a.equal((await claim(agent,member)).state,'forbidden');
+    a.equal((await claim(randomUUID(),admin)).state,'missing');
+    const first = await claim(agent,admin);
+    a.equal(first.state,'claimed');
+    a.equal((await claim(agent,admin)).state,'busy');
+    a.equal((await claim()).jobs.length,0);
+    a.equal(await finish(first.jobs[0].run_id,'error'),true);
+    a.equal((await claim(agent,admin)).state,'limited');
+    a.deepEqual((await db.query('select last_attempt from agents where id=$1',[agent])).rows[0],before);
+    const automatic = await claim();
+    a.equal(automatic.jobs.length,1);
+    await db.query("update agents set last_manual_attempt=now()-interval '61 seconds' where id=$1",[agent]);
+    a.equal((await claim(agent,admin)).state,'busy');
+    await db.query("update news_runs set started=now()-interval '4 minutes' where id=$1",[automatic.jobs[0].run_id]);
+    const retry = await claim(agent,admin);
+    a.equal(retry.state,'claimed');
+    a.equal((await db.query('select status from news_runs where id=$1',[automatic.jobs[0].run_id])).rows[0].status,'error');
+    a.equal(await finish(automatic.jobs[0].run_id,'success'),false);
+    a.equal(await finish(retry.jobs[0].run_id,'partial'),true);
+    const last = (await db.query('select trigger_kind,status from news_runs where id=$1',[retry.jobs[0].run_id])).rows[0];
+    a.deepEqual(last,{ trigger_kind:'manual',status:'partial' });
+    a.ok((await db.query('select last_success from agents where id=$1',[agent])).rows[0].last_success);
+    a.equal((await claim()).jobs.length,0);
+  });
+
 });

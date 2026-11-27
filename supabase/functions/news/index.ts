@@ -11,30 +11,57 @@ const plain = (value: unknown) => typeof value === 'string'
   ? decodeHTML(value.replace(/<[^>]{1,1000}>/g, ' ')).replace(/\s+/g, ' ').trim().slice(0, 3500) : '';
 const xml = new XMLParser({ ignoreAttributes: false, parseTagValue: false, processEntities: false, isArray: name => ['item','entry','link'].includes(name) });
 
-async function download(url: URL, maxBytes = 550_000) {
-  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(6500) });
-  if (!response.ok || !response.body) throw new Error('HTTP ' + response.status);
+const rssLimit = 5_000_000;
+const rssTimeoutMs = 12_000;
+
+async function download(url: URL, maxBytes = 550_000, timeoutMs = 6500) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let response: Response;
+  try {
+    response = await fetch(url, { redirect: 'manual', signal });
+  } catch (error) {
+    throw downloadFailure(error, signal, timeoutMs);
+  }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('Источник перенаправляет запрос. Укажите конечный HTTPS-адрес.');
+  }
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('Источник ответил HTTP ' + response.status + '.');
+  }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
+  const parts: string[] = [];
   let size = 0;
-  let body = '';
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) return body + decoder.decode();
-      size += value.byteLength;
-      if (size > maxBytes) throw new Error('Источник превысил лимит размера');
-      body += decoder.decode(value, { stream: true });
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try { chunk = await reader.read(); }
+      catch (error) { throw downloadFailure(error, signal, timeoutMs); }
+      if (chunk.done) return parts.join('') + decoder.decode();
+      size += chunk.value.byteLength;
+      if (size > maxBytes) throw new Error('Источник превысил лимит размера (' + maxBytes.toLocaleString('ru-RU') + ' байт).');
+      parts.push(decoder.decode(chunk.value, { stream: true }));
     }
   } finally { await reader.cancel().catch(() => {}); }
 }
 
+function downloadFailure(error: unknown, signal: AbortSignal, timeoutMs: number) {
+  if (signal.aborted || error instanceof Error && error.name === 'TimeoutError') {
+    return new Error('Источник не ответил или не передал данные за ' + (timeoutMs / 1000) + ' с.');
+  }
+  return new Error('Ошибка сети при загрузке источника.');
+}
+
 async function rss(address: string): Promise<Candidate[]> {
-  const url = new URL(address);
+  let url: URL;
+  try { url = new URL(address); } catch { throw new Error('Некорректный адрес RSS.'); }
   if (url.protocol !== 'https:' || url.username || url.password || url.port || !rssHosts.has(url.hostname)) throw new Error('Хост RSS должен быть разрешён на сервере');
-  const text = await download(url);
+  const text = await download(url, rssLimit, rssTimeoutMs);
   if (/<!DOCTYPE|<!ENTITY/i.test(text)) throw new Error('Лента содержит неподдерживаемый DTD');
-  const document = xml.parse(text);
+  let document;
+  try { document = xml.parse(text); } catch { throw new Error('Не удалось прочитать XML ленты.'); }
   const feed = document.rss?.channel ?? document.feed;
   if (!feed) throw new Error('Ожидалась лента RSS или Atom');
   const items = (feed.item ?? feed.entry ?? []).slice(0, 35);
@@ -114,29 +141,37 @@ function modelAdapter() {
   };
 }
 
-async function processAgent(agent: Agent) {
-  const { data: run, error: openError } = await db.from('news_runs').insert({ agent_id: agent.id }).select('id').single();
-  if (openError) throw openError;
+type Job = { agent: Agent; run_id: string };
+type Claim = { state: 'claimed'; jobs: Job[] } | { state: 'busy' | 'missing' | 'forbidden' | 'limited'; retry_after?: number };
+
+async function processAgent({ agent, run_id }: Job) {
   const failures: string[] = [];
   let stored = 0;
   let fetched = 0;
   try {
     const pulls: { label: string; run: () => Promise<Candidate[]> }[] = [];
     if (agent.mode !== 'search') {
-      const { data, error } = await db.from('sources').select('kind,url').eq('agent_id', agent.id);
+      const { data, error } = await db.from('sources').select('kind,url').eq('agent_id', agent.id).order('id');
       if (error) throw new Error(error.message);
       for (const [index, source] of (data as Source[]).entries()) {
         pulls.push({ label: 'Источник ' + (index + 1), run: () => source.kind === 'rss' ? rss(source.url) : telegram(source.url) });
       }
     }
     if (agent.mode !== 'sources') pulls.push({ label: 'Поиск', run: () => search(agent.topic) });
-    const batches = await Promise.allSettled(pulls.map(pull => pull.run()));
-    const items = batches.flatMap((batch, index) => {
-      if (batch.status === 'fulfilled') { fetched++; return batch.value; }
-      const reason = batch.reason instanceof Error ? batch.reason.message : 'сбой получения';
-      failures.push(pulls[index].label + ' — ' + (reason.includes('http') ? 'сбой HTTP' : reason.slice(0, 130)));
-      return [];
-    });
+    const items: Candidate[] = [];
+    for (let offset = 0; offset < pulls.length; offset += 2) {
+      const queue = pulls.slice(offset, offset + 2);
+      const results = await Promise.allSettled(queue.map(pull => pull.run()));
+      results.forEach((result, index) => {
+        if (result.status === 'fulfilled') {
+          fetched++;
+          items.push(...result.value);
+        } else {
+          const reason = result.reason instanceof Error ? result.reason.message : 'сбой получения';
+          failures.push(queue[index].label + ' — ' + reason.slice(0, 130));
+        }
+      });
+    }
     const model = modelAdapter();
     let modelFailed = false;
     let remainingModel = 3;
@@ -168,30 +203,69 @@ async function processAgent(agent: Agent) {
     failures.push('Ошибка обработки или сохранения.');
     fetched = 0;
   }
-  const now = new Date().toISOString();
-  if (fetched) {
-    const { error } = await db.from('agents').update({ last_success: now }).eq('id', agent.id);
-    if (error) { failures.push('Не удалось записать время обновления.'); fetched = 0; }
+  const status = !fetched ? 'error' : failures.length ? 'partial' : 'success';
+  const detail = 'Материалов в категории: ' + stored + '. ' + failures.join(' ');
+  const { data, error } = await db.rpc('finish_news_job', { p_run: run_id, p_status: status, p_detail: detail });
+  if (error || !data) throw new Error('Не удалось сохранить результаты');
+  return { status, detail };
+}
+
+const manualHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Cache-Control': 'no-store',
+};
+
+function manualResponse(data: object, status = 200) {
+  return Response.json(data, { status, headers: manualHeaders });
+}
+
+async function runManual(req: Request) {
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: manualHeaders });
+  if (req.method !== 'POST') return manualResponse({ error: 'Недопустимый метод.' }, 405);
+  const token = req.headers.get('Authorization')?.match(/^Bearer (.+)$/i)?.[1];
+  if (!token) return manualResponse({ error: 'Войдите в аккаунт.' }, 401);
+  try {
+    const { data: identity } = await db.auth.getUser(token);
+    if (!identity.user) return manualResponse({ error: 'Войдите в аккаунт.' }, 401);
+    const body = await req.json().catch(() => null);
+    const id = body?.agent_id;
+    if (typeof id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) {
+      return manualResponse({ error: 'Укажите агента.' }, 400);
+    }
+    const { data, error } = await db.rpc('claim_news_job', { p_agent: id, p_actor: identity.user.id });
+    if (error || !data) return manualResponse({ error: 'Не удалось запустить обновление.' }, 503);
+    const claim = data as Claim;
+    switch (claim.state) {
+      case 'forbidden': return manualResponse({ error: 'Обновлять новости вручную может только администратор.' }, 403);
+      case 'missing': return manualResponse({ error: 'Агент не найден.' }, 404);
+      case 'busy': return manualResponse({ error: 'Этот агент уже обновляется.' }, 409);
+      case 'limited': return manualResponse({ error: `Повторите через ${claim.retry_after ?? 60} с.` }, 429);
+      case 'claimed': return manualResponse(await processAgent(claim.jobs[0]));
+    }
+  } catch {
+    return manualResponse({ error: 'Не удалось завершить обновление. Проверьте диагностику.' }, 503);
   }
-  const { error } = await db.from('news_runs').update({
-    finished: now, status: !fetched ? 'error' : failures.length ? 'partial' : 'success',
-    detail: 'Материалов в категории: ' + stored + '. ' + failures.join(' '),
-  }).eq('id', run.id);
-  if (error) throw error;
-  return fetched > 0;
 }
 
 Deno.serve(async req => {
+  const path = new URL(req.url).pathname;
+  if (path.endsWith('/manual')) return runManual(req);
   if (req.method !== 'POST') return new Response('Method', { status: 405 });
-  if (new URL(req.url).pathname.endsWith('/telegram')) return ingestTelegram(req);
+  if (path.endsWith('/telegram')) return ingestTelegram(req);
   const secret = Deno.env.get('NEWS_CRON_SECRET');
   if (!secret || req.headers.get('X-Svodka-Cron') !== secret) return new Response('Unauthorized', { status: 401 });
-  const { data, error } = await db.rpc('claim_news');
-  if (error) return Response.json({ error: 'Не удалось запустить обновление' }, { status: 503 });
   try {
-    const results = await Promise.all((data as Agent[]).map(processAgent));
-    return Response.json({ run: results.length, success: results.filter(Boolean).length });
+    const { data, error } = await db.rpc('claim_news_job');
+    if (error || !data) return Response.json({ error: 'Не удалось запустить обновление' }, { status: 503 });
+    const jobs = (data as Extract<Claim, { state: 'claimed' }>).jobs;
+    const results = await Promise.allSettled(jobs.map(processAgent));
+    return Response.json({
+      run: results.length,
+      success: results.filter(r => r.status === 'fulfilled' && r.value.status !== 'error').length,
+    }, { status: results.some(r => r.status === 'rejected') ? 503 : 200 });
   } catch {
-    return Response.json({ error: 'Не удалось сохранить результаты' }, { status: 503 });
+    return Response.json({ error: 'Не удалось завершить обновление' }, { status: 503 });
   }
 });

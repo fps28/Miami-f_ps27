@@ -476,6 +476,32 @@ function AdminNews({ zone }: { zone: string }) {
   const agents = useLoad(() => unwrap(client().from('agents').select('id,name,topic,last_success').order('name').returns<Agent[]>()), []);
   const runs = useLoad(() => unwrap(client().from('news_runs').select('*,agents(name)').order('id', { ascending: false }).limit(30)), []);
   const [form, setForm] = useState<AgentForm>();
+  const [refreshes, setRefreshes] = useState<Record<string, { busy: boolean; label: string; error?: boolean }>>({});
+  function setRefresh(id: string, result: { busy: boolean; label: string; error?: boolean }) {
+    setRefreshes(current => ({ ...current, [id]: result }));
+  }
+  async function refreshAgent(id: string) {
+    if (refreshes[id]?.busy) return;
+    setRefresh(id, { busy: true, label: 'Обновляем новости…' });
+    try {
+      const { data, error } = await client().functions.invoke<{ status: 'success' | 'partial' | 'error'; detail: string }>('news/manual', {
+        body: { agent_id: id },
+      });
+      if (error) {
+        const response = 'context' in error ? error.context : null;
+        const failure = response instanceof Response ? await response.json().catch(() => null) : null;
+        throw new Error(typeof failure?.error === 'string' ? failure.error : 'Не удалось связаться с обработчиком новостей.');
+      }
+      if (!data || !['success', 'partial', 'error'].includes(data.status)) throw new Error('Проверьте, что Edge Function news обновлена.');
+      const label = { success: 'Обновлено', partial: 'Обновлено частично', error: 'Ошибка обновления' }[data.status];
+      setRefresh(id, { busy: false, label: label + ' · ' + data.detail, error: data.status === 'error' });
+      agents.reload();
+    } catch (error) {
+      setRefresh(id, { busy: false, label: message(error), error: true });
+    } finally {
+      runs.reload();
+    }
+  }
   const action = useAction();
   const admin = (p_action: string, p_data: object) => unwrap(client().rpc('admin', { p_action, p_data }));
   const selectAgent = (id: string) => void action.run(async () => {
@@ -489,14 +515,22 @@ function AdminNews({ zone }: { zone: string }) {
   return <div className="panel stack">
     <h3>Новостные агенты</h3>
     <p className="muted">Включённые агенты обновляются раз в 24 часа. Возможны задержки.</p>
-    <State result={agents}>{items => <div className="row">{items?.map(a => <button disabled={action.busy} key={a.id} onClick={() => selectAgent(a.id)}>{a.name}</button>)}</div>}</State>
+    <State result={agents}>{items => <div className="stack">{items?.map(a => <section key={a.id} className="stack list-item" aria-label={a.name}>
+      <div className="row">
+        <button disabled={action.busy} onClick={() => selectAgent(a.id)}>{a.name}</button>
+        <button disabled={refreshes[a.id]?.busy} onClick={() => void refreshAgent(a.id)}>
+          {refreshes[a.id]?.busy ? 'Обновляем…' : 'Обновить сейчас'}
+        </button>
+      </div>
+      <div role="status" className={refreshes[a.id]?.error ? 'error' : 'muted'}>{refreshes[a.id]?.label}</div>
+    </section>)}</div>}</State>
     <button disabled={action.busy} onClick={() => setForm(blankAgent)}>Новый агент</button>
     {form && <AgentEditor key={form.id ?? 'new'} initial={form} close={() => setForm(undefined)} save={data => action.run(async () => {
       await admin('agent', data); setForm(undefined); agents.reload();
     })} busy={action.busy}/>}
     {action.notice}
     <details><summary>Диагностика обновлений</summary>
-      <State result={runs}>{rows => rows?.length ? <ul className="stack">{rows.map(row => <li key={row.id}><strong>{row.agents?.name}</strong> · {format(row.started, zone)}<p>{({ success: 'Успешно', partial: 'Частично', error: 'Ошибка', running: 'В работе' } as Record<string, string>)[row.status] ?? row.status} · {row.detail}</p></li>)}</ul> : <p>Запусков ещё нет.</p>}</State>
+      <State result={runs}>{rows => rows?.length ? <ul className="stack">{rows.map(row => <li key={row.id}><strong>{row.agents?.name}</strong> · {format(row.started, zone)}{row.trigger_kind === 'manual' && ' · вручную'}<p>{({ success: 'Успешно', partial: 'Частично', error: 'Ошибка', running: 'В работе' } as Record<string, string>)[row.status] ?? row.status} · {row.detail}</p></li>)}</ul> : <p>Запусков ещё нет.</p>}</State>
       <button onClick={runs.reload}>Обновить диагностику</button>
     </details>
   </div>;
